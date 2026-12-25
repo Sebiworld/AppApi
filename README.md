@@ -75,6 +75,20 @@ Since version 1.2.0 it is possible to install AppApi modules that provide their 
 
 A detailed description of the changes per version can be found here: [**Changelog**](https://github.com/Sebiworld/AppApi/wiki/Changelog)
 
+### 1.6.0
+
+Session hardening. Existing installations keep working without changes; the three new settings are off after the upgrade.
+
+- Accounts that may not log in (unpublished, or rejected by `Session::allowLogin()`, e.g. a role in `$config->loginDisabledRoles`) can no longer use their access tokens, renew them with a refresh token, or log in, as in ProcessWire's own login. This is checked on every request with a token, so hooks on `Session::allowLogin()` now also apply to existing tokens. The rule can be changed by hooking `Auth::isUserAllowed()`.
+- A login of such an account gets one throwaway password hash comparison like an unknown account and counts for the login throttle under its account name like an active account, so neither the answer nor its duration reveals the account. `Session::loginFailure()` is still called for it ("Login not allowed").
+- Logout (`DELETE` on the auth endpoint) with an expired access token now revokes its refresh token. The route no longer authenticates before the logout; `Auth::doLogout()` authenticates itself (errors no longer stop the logout) and verifies the signature of an expired access token before it revokes the refresh token. A logout with an invalid or expired token is answered with `success: true`.
+- New `Auth::revokeAllTokens(User|int $user): int` revokes every refresh token (and with it every access token) of a user in all applications, e.g. after a password change or when an account is deactivated. It returns the number of revoked tokens.
+- A revoked or unknown refresh token, and an access token whose refresh token was revoked, are answered with the usual "invalid token" errors (`invalid_token`, `access_token_invalid`) instead of an internal server error.
+- New setting "Reject login credentials in the URL": a login then only accepts username, email and password from the request body or the Basic Authorization header.
+- New setting "Answer throttled logins with 429 Too Many Requests": a login blocked by SessionLoginThrottle is then answered with status 429 and errorcode `too_many_requests` instead of 401 `login_not_successful`.
+- New setting "Grace period for replaced refresh tokens (seconds)" (`refresh_token_grace_period`, default 0 = off): every renewal replaces the refresh token. Within the grace period, a retry with the directly replaced refresh token (e.g. after a lost answer) gets a new access token and the current refresh token instead of an error. Such a retry renews nothing, so the grace period cannot be chained, and there is still only one valid refresh token per session. Logout, `Auth::revokeAllTokens()` and deactivated accounts end it at once. Only the expiration time of the replaced token and the end of the grace period are stored (WireCache), not the token. Security trade-off: within the grace period, an intercepted replaced refresh token can be exchanged for the current refresh token, which takes over the session until logout or revocation. Keep the value as small as possible.
+- `Auth::failLoginAttempt()`, `Auth::getComparisonPassword()` and `Auth::getGraceTime()` are hookable.
+
 <a name="versioning"></a>
 
 ## Versioning
