@@ -154,7 +154,8 @@ class DefaultRoutes {
 					]
 				]
 			]],
-			['DELETE', '', Auth::class, 'logout', ['auth' => false], [
+			// The access token is checked by Auth::doLogout() itself, so that an expired one can still end its session:
+			['DELETE', '', Auth::class, 'logout', ['auth' => false, 'handle_authentication' => false], [
 				// documentation
 				'summary' => 'Logout User',
 				'description' => 'Logs the user out and terminates their current session.',

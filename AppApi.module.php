@@ -24,7 +24,7 @@ class AppApi extends Process implements Module {
 		return [
 			'title' => 'AppApi',
 			'summary' => 'Module to create a REST API with ProcessWire',
-			'version' => '1.5.2',
+			'version' => '1.6.0',
 			'author' => 'Sebastian Schendel',
 			'icon' => 'terminal',
 			'href' => 'https://modules.processwire.com/modules/app-api/',
@@ -228,6 +228,37 @@ class AppApi extends Process implements Module {
 				$this->error('Error altering db-tables: ' . $e->getMessage());
 			}
 		}
+
+		if (version_compare($this->wire('modules')->formatVersion($fromVersion), '1.6.0', '<')) {
+			// Settings added in 1.6.0 start switched off, which keeps the previous behavior:
+			$modules = $this->wire('modules');
+			$configData = $modules->getConfig('AppApi');
+			$upgradedConfigData = self::getUpgradedConfig(is_array($configData) ? $configData : [], $modules->formatVersion($fromVersion));
+			if ($upgradedConfigData !== $configData) {
+				$modules->saveConfig('AppApi', $upgradedConfigData);
+			}
+		}
+	}
+
+	/**
+	 * Returns the module configuration with the settings that were added after $fromVersion.
+	 * New settings are switched off, so an upgrade keeps the previous behavior. Existing values stay.
+	 *
+	 * @param array $configData Module configuration
+	 * @param string $fromVersion Version before the upgrade (e.g. "1.5.2")
+	 *
+	 * @return array
+	 */
+	public static function getUpgradedConfig(array $configData, $fromVersion) {
+		if (version_compare((string) $fromVersion, '1.6.0', '<')) {
+			foreach (['reject_query_credentials', 'throttle_error', 'refresh_token_grace_period'] as $setting) {
+				if (!array_key_exists($setting, $configData)) {
+					$configData[$setting] = 0;
+				}
+			}
+		}
+
+		return $configData;
 	}
 
 	public function ___execute() {

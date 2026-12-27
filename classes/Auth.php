@@ -8,6 +8,8 @@ use \Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 
 class Auth extends WireData {
+	const graceCacheNamespace = 'AppApiRefreshGrace';
+
 	protected $apikey = false;
 	protected $application = false;
 
@@ -171,6 +173,10 @@ class Auth extends WireData {
 	}
 
 	public function ___doLogin($data) {
+		if ($this->isSettingActive('reject_query_credentials')) {
+			$data = self::withoutQueryCredentials($data, is_array($_GET) ? $_GET : [], $this->getRequestBodyParams());
+		}
+
 		$access = $this->getLogintype($data);
 		$loggedIn = false;
 		$user = null;
@@ -218,6 +224,15 @@ class Auth extends WireData {
 			}
 		}
 
+		// Accounts that may not log in (e.g. unpublished) get one throwaway password hash comparison like
+		// unknown accounts, and count for the throttle under their account name like active accounts,
+		// so neither the answer nor the time it takes reveals them.
+		$inactiveUser = null;
+		if ($user && $user->id && !$this->isUserAllowed($user)) {
+			$inactiveUser = $user;
+			$user = null;
+		}
+
 		// SessionLoginThrottle only loads itself for form posts. Load it explicitly so that
 		// JSON bodies and the Authorization header are throttled as well.
 		$this->loadLoginThrottle();
@@ -230,10 +245,16 @@ class Auth extends WireData {
 				$loggedIn = $this->wire('session')->login($user->name, $password);
 			} elseif ($user && $user->id) {
 				$this->failLoginAttempt($user->name, '');
+			} elseif ($inactiveUser) {
+				// Session::loginFailure() is called as in Session::login() for accounts that may not log in:
+				$this->failLoginAttempt($inactiveUser->name, (string) $password, 'Login not allowed');
 			} elseif ($attemptedName !== null) {
 				$this->failLoginAttempt($attemptedName, (string) $password);
 			}
 		} catch (SessionLoginThrottleException $e) {
+			if ($this->isSettingActive('throttle_error')) {
+				throw new AuthException('Too many login attempts. Please try again later.', 429, ['errorcode' => 'too_many_requests']);
+			}
 			$loggedIn = false;
 		}
 
@@ -330,14 +351,32 @@ class Auth extends WireData {
 	 *
 	 * @param string $attemptedName Account name, or login name or email address from the request
 	 * @param string $password
+	 * @param string $failureReason If set, Session::loginFailure() is called with this reason (as Session::login() does)
 	 */
-	protected function failLoginAttempt($attemptedName, $password) {
+	protected function ___failLoginAttempt($attemptedName, $password, $failureReason = '') {
+		$session = $this->wire('session');
 		$name = $this->wire('sanitizer')->pageNameUTF8((string) $attemptedName);
-		if (strlen($name) && !$this->wire('session')->allowLoginAttempt($name)) {
+		if (strlen($name) && !$session->allowLoginAttempt($name)) {
+			if ($failureReason !== '') {
+				$session->loginFailure($name, 'Blocked login attempt');
+			}
 			return;
 		}
 
-		$this->wire(new Password())->matches((string) $password);
+		$this->getComparisonPassword()->matches((string) $password);
+
+		if ($failureReason !== '') {
+			$session->loginFailure($name, $failureReason);
+		}
+	}
+
+	/**
+	 * Returns the throwaway password that failed login attempts are compared against.
+	 *
+	 * @return Password
+	 */
+	protected function ___getComparisonPassword() {
+		return $this->wire(new Password());
 	}
 
 	protected function ___createRefreshToken($args = []) {
@@ -379,7 +418,7 @@ class Auth extends WireData {
 			throw new AuthException('Invalid User', 400, ['errorcode' => 'invalid_user']);
 		}
 
-		$refreshtokenFromDB = $this->application->getApptoken($token->jti);
+		$refreshtokenFromDB = $this->findApptoken($token->jti ?? null);
 		if (!$refreshtokenFromDB instanceof Apptoken || !$refreshtokenFromDB->isValid()) {
 			throw new AuthException('Invalid Token', 400, ['errorcode' => 'invalid_token']);
 		}
@@ -388,23 +427,41 @@ class Auth extends WireData {
 			throw new AuthException('Invalid User', 400, ['errorcode' => 'invalid_user']);
 		}
 
+		// Accounts that may not log in any more (e.g. unpublished) cannot renew their access token:
+		if (!$this->isUserAllowed($user)) {
+			throw new AuthException('Invalid Token', 400, ['errorcode' => 'invalid_token']);
+		}
+
 		if (!$refreshtokenFromDB->isAccessible()) {
 			throw new RefreshtokenExpiredException();
 		}
 
 		if (!$refreshtokenFromDB->matchesWithJWT($token)) {
-			throw new RefreshtokenExpiredException();
+			if (!$this->isReplacedWithinGracePeriod($refreshtokenFromDB, $token)) {
+				throw new RefreshtokenExpiredException();
+			}
+
+			// The refresh token was replaced moments ago (e.g. the answer got lost and the client retries):
+			// answer with a new access token and the current refresh token, without renewing anything.
+			return [
+				'access_token' => $this->createAccessTokenJWT($user, [
+					'rtkn' => $refreshtokenFromDB->getTokenID()
+				]),
+				'refresh_token' => $refreshtokenFromDB->getJWT($this->application->getTokenSecret())
+			];
 		}
 
 		$accesstoken = $this->createAccessTokenJWT($user, [
 			'rtkn' => $refreshtokenFromDB->getTokenID()
 		]);
 
+		$previousExpirationTime = $refreshtokenFromDB->getExpirationTime();
 		$refreshtokenFromDB->setExpirationTime(time() + $this->application->getExpiresIn()); // Refreshtoken is valid for 30 days
 		$refreshtokenFromDB->setLastUsed(time());
 		if (!$refreshtokenFromDB->save()) {
 			throw new InternalServererrorException('Token could not be saved', 500);
 		}
+		$this->rememberReplacedRefreshtoken($refreshtokenFromDB, $previousExpirationTime);
 
 		return [
 			'access_token' => $accesstoken,
@@ -442,6 +499,13 @@ class Auth extends WireData {
 	}
 
 	public function ___doLogout() {
+		// The logout route does not authenticate before the logout, so that an expired access token can still
+		// end its session. Authenticate here (as before) for hooks and the log, but never let it stop the logout:
+		try {
+			$this->handleAuthentication();
+		} catch (\Throwable $e) {
+		}
+
 		// Remove Refresh-Token if Double-JWT:
 		try {
 			if ($this->application->getAuthtype() === Application::authtypeDoubleJWT) {
@@ -456,7 +520,9 @@ class Auth extends WireData {
 
 					$token = JWT::decode($tokenString, new Key($secret, 'HS256'));
 				} catch (\Firebase\JWT\ExpiredException $e) {
-					throw new AccesstokenExpiredException();
+					// The signature has been verified before the expiration time is checked.
+					// An expired access token still ends the session of its refresh token.
+					$token = $e->getPayload();
 				} catch (\Firebase\JWT\BeforeValidException $e) {
 					throw new AccesstokenNotBeforeException();
 				} catch (\Throwable $e) {
@@ -478,7 +544,7 @@ class Auth extends WireData {
 				}
 
 				// Get Refreshtoken that was used to generate this accesstoken:
-				$refreshtokenFromDB = $this->application->getApptoken($token->rtkn);
+				$refreshtokenFromDB = $this->findApptoken($token->rtkn ?? null);
 				if (!$refreshtokenFromDB instanceof Apptoken || !$refreshtokenFromDB->isValid()) {
 					throw new AccesstokenInvalidException();
 				}
@@ -490,6 +556,11 @@ class Auth extends WireData {
 				if (!$refreshtokenFromDB->matchesWithJWT($token)) {
 					throw new AccesstokenInvalidException();
 				}
+
+				// The token is genuine: the logout (Session::logoutSuccess(), log) is for its user.
+				$this->wire('users')->setCurrentUser($user);
+				$this->tokenId = $refreshtokenFromDB->getID();
+				$this->forgetReplacedRefreshtoken($refreshtokenFromDB);
 
 				if (!$refreshtokenFromDB->delete()) {
 					throw new InternalServererrorException('Token could not be removed', 500);
@@ -503,6 +574,238 @@ class Auth extends WireData {
 		return [
 			'success' => true
 		];
+	}
+
+	/**
+	 * Checks whether an account may log in and use its tokens. Guest and unpublished accounts may not,
+	 * and neither may accounts that Session::allowLogin() rejects (e.g. a role listed in
+	 * $config->loginDisabledRoles), as in ProcessWire's own login. Hook after this method to change the rule.
+	 *
+	 * @param User $user
+	 *
+	 * @return boolean
+	 */
+	public function ___isUserAllowed(User $user) {
+		if (!$user->id || $user->isGuest()) {
+			return false;
+		}
+
+		if ($user->isUnpublished()) {
+			return false;
+		}
+
+		return (bool) $this->wire('session')->allowLogin($user->name, $user);
+	}
+
+	/**
+	 * Revokes every refresh token (and with it every access token) of a user, in all applications.
+	 * Use it e.g. after a password change, when an account is deactivated or deleted, or to log a
+	 * user out everywhere. Sessions of the PHP-session authentication are not affected, and single
+	 * JWTs stay valid until they expire.
+	 *
+	 * @param User|int $user User or user ID
+	 *
+	 * @return int Number of revoked tokens
+	 */
+	public static function revokeAllTokens(User|int $user): int {
+		return (int) self::getInstance()->doRevokeAllTokens($user);
+	}
+
+	/**
+	 * @param User|int $user User or user ID
+	 *
+	 * @return int Number of revoked tokens
+	 */
+	public function ___doRevokeAllTokens($user) {
+		$userId = $user instanceof User ? (int) $user->id : (int) $this->wire('sanitizer')->int($user);
+		if ($userId < 1) {
+			return 0;
+		}
+
+		$database = $this->wire('database');
+		$query = $database->prepare('SELECT `id` FROM `' . AppApi::tableApptokens . '` WHERE `user_id`=:user_id;');
+		$query->execute([':user_id' => $userId]);
+		$cache = $this->wire('cache');
+		foreach ($query->fetchAll(\PDO::FETCH_COLUMN) as $id) {
+			$cache->deleteFor(self::graceCacheNamespace, 'token-' . (int) $id);
+		}
+
+		$query = $database->prepare('DELETE FROM `' . AppApi::tableApptokens . '` WHERE `user_id`=:user_id;');
+		$query->execute([':user_id' => $userId]);
+
+		return $query->rowCount();
+	}
+
+	/**
+	 * Grace period in seconds in which a refresh token that was just replaced is still accepted (module setting
+	 * "refresh_token_grace_period", 0 = off).
+	 *
+	 * @return int
+	 */
+	protected function getGracePeriod() {
+		$appApi = $this->wire('modules')->get('AppApi');
+		$seconds = $appApi instanceof Module ? (int) $appApi->get('refresh_token_grace_period') : 0;
+		return max(0, $seconds);
+	}
+
+	/**
+	 * Current time for the grace period of replaced refresh tokens.
+	 *
+	 * @return int
+	 */
+	protected function ___getGraceTime() {
+		return time();
+	}
+
+	/**
+	 * Remembers the expiration time of a refresh token that was just replaced by a renewal, so that a retry with the
+	 * replaced token is accepted during the grace period. Only the expiration time and the end of the grace period
+	 * are stored (in WireCache), never the token itself. A later renewal overwrites it, so at most the directly
+	 * replaced token is accepted.
+	 *
+	 * @param Apptoken $refreshtoken
+	 * @param int|null $previousExpirationTime
+	 */
+	protected function rememberReplacedRefreshtoken(Apptoken $refreshtoken, $previousExpirationTime) {
+		$gracePeriod = $this->getGracePeriod();
+		$name = 'token-' . (int) $refreshtoken->getID();
+		$cache = $this->wire('cache');
+
+		if ($gracePeriod < 1) {
+			// No extra query without a grace period. An entry left from an earlier grace period no longer
+			// matches the current expiration time, so it is never used.
+			return;
+		}
+
+		if (!is_int($previousExpirationTime) || $previousExpirationTime === $refreshtoken->getExpirationTime()) {
+			$cache->deleteFor(self::graceCacheNamespace, $name);
+			return;
+		}
+
+		$cache->saveFor(self::graceCacheNamespace, $name, [
+			'exp' => $previousExpirationTime,
+			'current' => $refreshtoken->getExpirationTime(),
+			'until' => $this->getGraceTime() + $gracePeriod
+		], $gracePeriod + 60);
+	}
+
+	/**
+	 * @param Apptoken $refreshtoken
+	 */
+	protected function forgetReplacedRefreshtoken(Apptoken $refreshtoken) {
+		$this->wire('cache')->deleteFor(self::graceCacheNamespace, 'token-' . (int) $refreshtoken->getID());
+	}
+
+	/**
+	 * Checks whether a refresh token JWT is the token that the stored refresh token replaced, and the grace period
+	 * has not ended yet.
+	 *
+	 * @param Apptoken $refreshtoken Stored refresh token
+	 * @param object $jwt Decoded refresh token
+	 *
+	 * @return boolean
+	 */
+	protected function isReplacedWithinGracePeriod(Apptoken $refreshtoken, $jwt) {
+		if ($this->getGracePeriod() < 1 || !is_object($jwt) || !isset($jwt->exp)) {
+			return false;
+		}
+
+		$replaced = $this->wire('cache')->getFor(self::graceCacheNamespace, 'token-' . (int) $refreshtoken->getID());
+		if (!is_array($replaced) || !isset($replaced['exp'], $replaced['current'], $replaced['until'])) {
+			return false;
+		}
+
+		// Only an entry of the latest renewal counts:
+		if ($replaced['current'] !== $refreshtoken->getExpirationTime()) {
+			return false;
+		}
+
+		if ($jwt->exp !== $replaced['exp'] || $this->getGraceTime() > (int) $replaced['until']) {
+			return false;
+		}
+
+		// Apart from the expiration time, the token must match the stored one:
+		$current = clone $jwt;
+		$current->exp = $refreshtoken->getExpirationTime();
+		return $refreshtoken->matchesWithJWT($current);
+	}
+
+	/**
+	 * Returns the stored token with the given token ID of the current application, or null if there is none
+	 * (e.g. because it has been revoked).
+	 *
+	 * @param mixed $tokenID
+	 *
+	 * @return Apptoken|null
+	 */
+	protected function findApptoken($tokenID) {
+		if (!is_string($tokenID) || $tokenID === '') {
+			return null;
+		}
+
+		try {
+			$apptoken = $this->application->getApptoken($tokenID);
+		} catch (ApptokenException $e) {
+			return null;
+		}
+
+		return $apptoken instanceof Apptoken ? $apptoken : null;
+	}
+
+	/**
+	 * Whether a checkbox setting of the AppApi module is switched on.
+	 *
+	 * @param string $name
+	 *
+	 * @return boolean
+	 */
+	protected function isSettingActive($name) {
+		$appApi = $this->wire('modules')->get('AppApi');
+		return $appApi instanceof Module && !empty($appApi->get($name));
+	}
+
+	/**
+	 * Parameters of the request body: form fields and, for JSON requests, the decoded JSON object.
+	 *
+	 * @return array
+	 */
+	protected function ___getRequestBodyParams() {
+		$params = is_array($_POST) ? $_POST : [];
+
+		$contentType = $_SERVER['CONTENT_TYPE'] ?? ($_SERVER['HTTP_CONTENT_TYPE'] ?? '');
+		if (is_string($contentType) && stripos($contentType, 'application/json') !== false) {
+			$json = json_decode((string) @file_get_contents('php://input'), true);
+			if (is_array($json)) {
+				$params = array_merge($params, $json);
+			}
+		}
+
+		return $params;
+	}
+
+	/**
+	 * Removes login credentials (username, email, password) from the request data that were only sent
+	 * as query parameters, not in the request body.
+	 *
+	 * @param mixed $data Request data (query and body merged)
+	 * @param array $query Query parameters (format of $_GET)
+	 * @param array $body Body parameters
+	 *
+	 * @return mixed
+	 */
+	public static function withoutQueryCredentials($data, array $query, array $body) {
+		if (!is_object($data)) {
+			return $data;
+		}
+
+		$data = clone $data;
+		foreach (['username', 'email', 'password'] as $key) {
+			if (array_key_exists($key, $query) && !array_key_exists($key, $body)) {
+				unset($data->{$key});
+			}
+		}
+
+		return $data;
 	}
 
 	/*------------------------------------*\
@@ -643,9 +946,14 @@ class Auth extends WireData {
 				throw new AccesstokenInvalidException();
 			}
 
+			// Accounts that may not log in any more (e.g. unpublished) cannot use their tokens:
+			if (!$this->isUserAllowed($user)) {
+				throw new AccesstokenInvalidException();
+			}
+
 			if (!$singleJwt) {
 				// Get Refreshtoken that was used to generate this accesstoken:
-				$refreshtokenFromDB = $this->application->getApptoken($token->rtkn);
+				$refreshtokenFromDB = $this->findApptoken($token->rtkn ?? null);
 				if (!$refreshtokenFromDB instanceof Apptoken || !$refreshtokenFromDB->isValid()) {
 					throw new AccesstokenInvalidException();
 				}
